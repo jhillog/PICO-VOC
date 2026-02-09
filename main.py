@@ -9,7 +9,20 @@ import framebuf
 import network
 import socket
 import gc
+import ntptime
+import hashlib
+import binascii
+import secrets
+
 time.sleep(5)
+
+try:
+    from config import WIFI_SSID, WIFI_PASSWORD, TOTP_SECRET
+except ImportError:
+    print("ERROR: config.py not found!")
+    print("Copy config.example.py to config.py and add your credentials")
+    raise
+
 #screen setup
 spi = machine.SPI(0, baudrate=40000000, sck=machine.Pin(2), mosi=machine.Pin(3))
 cs = machine.Pin(5, machine.Pin.OUT)
@@ -31,7 +44,6 @@ raw = sensor.measure_raw()
 algo = VocAlgorithm()
 raw_gas = sensor.measure_raw()
 last_save_time = time.time()
-current_voc = 100 # Default starting value
 s = None
 
 time.sleep(1)
@@ -76,10 +88,6 @@ def update_raw_voc():
         
     return index1
 
-
-SSID = "Hill_house"
-PASSWORD = "Braero817207!"
-
 # --- 1. WiFi Connection ---
 def connect_wifi():
     wlan = network.WLAN(network.STA_IF)
@@ -107,20 +115,33 @@ def connect_wifi():
         print("WiFi Failed. Hard resetting in 5 seconds...")
         time.sleep(5)
         
-
 # --- 2. Initialize Hardware & Memory ---
 ip_address = connect_wifi()
-if ip_address:
-    addr = socket.getaddrinfo('0.0.0.0', 80)[0][-1]
-    s = socket.socket()
-    # THE FIX FOR EADDRINUSE:
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(addr)
-    s.listen(1)
-    s.setblocking(False) 
-else:
-    s = None
 
+if ip_address:
+    print("Syncing time...")
+    for attempt in range(5):  # Try 5 times
+        try:
+            ntptime.host = "pool.ntp.org"  # Try pool.ntp.org instead
+            ntptime.settime()
+            
+            # Verify it worked
+            current_time = time.time()
+            print(f"Time synced! Current timestamp: {current_time}")
+            
+            # Unix time should be > 1,600,000,000 (year 2020+)
+            if current_time > 1600000000:
+                print("✓ Time looks correct!")
+                break
+            else:
+                print(f"✗ Time seems wrong (too small): {current_time}")
+        except Exception as e:
+            print(f"Time sync attempt {attempt+1} failed: {e}")
+            time.sleep(2)
+    
+    # Final check
+    if time.time() < 1600000000:
+        print("WARNING: Time sync failed! TOTP won't work correctly.")
 
 def get_html(index, index1, last_save):
     # Convert the raw seconds into a readable tuple
@@ -186,79 +207,114 @@ def get_html(index, index1, last_save):
     </html>"""# --- 4. Main Loop ---
 print("System running. Access the site via your browser.")
 
-while True:
-    led = machine.Pin(16, machine.Pin.OUT)
-    led.toggle() # This will blink the tiny green light on the Pico every second
-    raw_signal = sensor.measure_raw(50, 25) 
-    voc_index = algo.process(raw_signal)
-        # 3. Web Server Logic (ADD IT HERE)
-    if s:
-        try:
-            cl, client_addr = s.accept()
-        except OSError:
-            cl = None
-
-        if cl:
-            try:
-                cl.settimeout(0.5)
-                request = b""
-                try:
-                    request = cl.recv(1024)
-                except:
-                    pass
-
-                if not request or b"favicon.ico" in request:
-                    cl.close()
-                else:
-                    response = get_html(current_voc, update_raw_voc(), last_save_time)
-                    full_response = (
-                        'HTTP/1.1 200 OK\r\n'
-                        'Content-Type: text/html\r\n'
-                        'Content-Length: ' + str(len(response)) + '\r\n'
-                        'Connection: close\r\n'
-                        '\r\n' + response
-                    )
-                    cl.sendall(full_response.encode('utf-8'))
-                    time.sleep(0.1) 
-                    cl.close()
-                    print(f"Success: Served {client_addr}")
-
-            except Exception as e: # <--- THIS must align with 'try:' above
-                print(f"Error: {e}")
-                try:
-                    cl.close()
-                except:
-                    pass
-    # D. Paste the Big Sticker to the Screen
-    tft.set_window(0, 0, 480, 96)
-    tft.write_data(big_buffer)
-
-    count = count + 1
-    time.sleep(.1)
-    current_voc = update_air_quality()
-    time.sleep(1)
+# 1. DIY HMAC-SHA1 (since 'import hmac' failed)
+def hmac_sha1(key, msg):
+    block_size = 64
     
+    # 1. Shorten key if needed
+    if len(key) > block_size:
+        key = hashlib.sha1(key).digest()
+        
+    # 2. Pad key if needed
+    if len(key) < block_size:
+        key = key + b'\x00' * (block_size - len(key))
+    
+    # 3. Create pads
+    ipad = bytearray(block_size)
+    opad = bytearray(block_size)
+    for i in range(block_size):
+        ipad[i] = key[i] ^ 0x36
+        opad[i] = key[i] ^ 0x5c
+    
+    # 4. FORCE CONVERSION to bytes before hashing
+    # (This is likely where the previous version failed)
+    inner_data = bytes(ipad) + msg
+    inner_hash = hashlib.sha1(inner_data).digest()
+    
+    outer_data = bytes(opad) + inner_hash
+    return hashlib.sha1(outer_data).digest()
+
+# Use the hex you just extracted
+def base32_decode(base32_str):
+    """Decode base32 string to bytes"""
+    base32_str = base32_str.replace(" ", "").upper().rstrip("=")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    
+    bits = ""
+    for char in base32_str:
+        if char in alphabet:
+            val = alphabet.index(char)
+            # Convert to 5-bit binary string, manual padding
+            b = bin(val)[2:]  # Remove '0b' prefix
+            b = "0" * (5 - len(b)) + b  # Pad to 5 bits
+            bits += b
+    
+    byte_data = bytearray()
+    for i in range(0, len(bits) - 7, 8):
+        byte_data.append(int(bits[i:i+8], 2))
+    
+    return bytes(byte_data)
+
+def get_totp(SECRET_BASE32):
+    now = time.time()
+    counter = now // 30  # Change this line!
+    msg = counter.to_bytes(8, 'big')
+    
+    key = base32_decode(SECRET_BASE32)
+    h = hmac_sha1(key, msg)
+    
+    offset = h[19] & 0x0f
+    res = (h[offset] & 0x7f) << 24 | (h[offset+1] & 0xff) << 16 | \
+          (h[offset+2] & 0xff) << 8 | (h[offset+3] & 0xff)
+    
+    return "{:06d}".format(res % 1000000)
+
+#led = machine.Pin(16, machine.Pin.OUT)  # Move outside loop
+last_counter = -1
+
+while True:
+#    led.toggle()
+    
+    # Only read sensor every 5 loops instead of every loop
+    if count % 5 == 0:
+        raw_signal = sensor.measure_raw(50, 25) 
+        voc_index = algo.process(raw_signal)
+        current_voc = update_air_quality()
+    
+    try:
+        now_seconds = time.time()
+        new_counter = now_seconds // 30
+        current_code = get_totp(SECRET_BASE32)
+        
+        if new_counter != last_counter:
+            print(f"*** UPDATING! Code: {current_code} ***")
+            last_counter = new_counter
+            
+    except Exception as e:
+        print(f"ERROR: {e}")
+    
+    # Draw display
     fbuf.fill(0x0000)
     big_fbuf.fill(0x0000)
-
-    msg = (current_voc)
-    if voc_index < 150: color = 0xE007 # Green in RGB565
-    elif voc_index < 250: color = 0xE0FF # Yellow
-    else: color = 0x00F8 # Red
-        
-    fbuf.text(str(msg), 0, 0, 0xFFFF)
-    fbuf.text(str(raw_gas), 0, 8, 0xFFFF)
-    fbuf.text(str(update_raw_voc()), 0, 16, 0xFFFF)
+    
+    if voc_index < 150: 
+        color = 0xe007
+    elif voc_index < 250: 
+        color = 0xe0ff
+    else: 
+        color = 0xF800
+    
+    #fbuf.text(f"{current_voc}", 0, 0, 0xFFFF)
+    fbuf.text(f"{raw_signal}", 0, 0, 0xFFFF)
+    fbuf.text(f"Code: {current_code}", 0, 16, 0xFFFF)
+    
     for y in range(0, 24):
         for x in range(0, 120):
-            # 2. Check the small buffer for a pixel
             if fbuf.pixel(x, y) > 0:
-                # 3. Draw the big block using the VOC 'color' variable
                 big_fbuf.fill_rect(x*4, y*4, 4, 4, color)
-
-    time.sleep(1)
-
-
-
-
-
+    
+    tft.set_window(0, 0, 480, 96)
+    tft.write_data(big_buffer)
+    
+    count = count + 1
+    time.sleep(0.3)  # Faster loop = quicker response
